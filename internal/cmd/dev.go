@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 )
 
 func runDev(args []string) error {
@@ -86,15 +89,106 @@ func runPromptDev(spec *skillSpec, port int) error {
 	return serveMCPStdio(spec.Name, string(promptContent))
 }
 
-func runMCPDev(spec *skillSpec, _ int) error {
-	fmt.Println("MCP skill dev mode — forwarding stdio to your MCP server process")
-	fmt.Println("TODO: launch the MCP server binary from spec and proxy stdio")
-	return nil
+// mcpRuntimeSpec mirrors the MCP skill runtime config from skill.json.
+type mcpRuntimeSpec struct {
+	Command   string   `json:"command"`
+	Args      []string `json:"args"`
+	Image     string   `json:"image"`
+	Transport string   `json:"transport"`
 }
 
+// cliRuntimeSpec mirrors the CLI skill spec from skill.json.
+type cliRuntimeSpec struct {
+	Binary          string   `json:"binary"`
+	AllowedCommands []string `json:"allowed_commands"`
+}
+
+// runMCPDev launches the MCP server binary from the skill spec and proxies
+// stdio between the terminal and the server process. This lets developers
+// test their MCP server interactively by typing JSON-RPC requests.
+func runMCPDev(spec *skillSpec, _ int) error {
+	var rs mcpRuntimeSpec
+	if spec.Spec != nil {
+		_ = json.Unmarshal(spec.Spec, &rs)
+	}
+
+	command := rs.Command
+	if command == "" && rs.Image != "" {
+		command = rs.Image
+	}
+	if command == "" {
+		return fmt.Errorf("MCP skill spec must include a 'command' or 'image' field")
+	}
+
+	fmt.Printf("Launching MCP server: %s %s\n", command, strings.Join(rs.Args, " "))
+	fmt.Println("Proxying stdio — type JSON-RPC requests or press Ctrl+C to stop")
+	fmt.Println()
+
+	return runSubprocess(command, rs.Args...)
+}
+
+// runCLIDev launches the mcp-cli-adapter wrapping the specified CLI binary.
+// The adapter translates allowed CLI commands into MCP tools.
 func runCLIDev(spec *skillSpec, _ int) error {
-	fmt.Println("CLI skill dev mode — wrapping CLI binary via mcp-cli-adapter")
-	fmt.Println("TODO: launch mcp-cli-adapter with config from spec")
+	var cs cliRuntimeSpec
+	if spec.Spec != nil {
+		_ = json.Unmarshal(spec.Spec, &cs)
+	}
+
+	if cs.Binary == "" {
+		return fmt.Errorf("CLI skill spec must include a 'binary' field")
+	}
+	if len(cs.AllowedCommands) == 0 {
+		return fmt.Errorf("CLI skill spec must include at least one 'allowed_commands' entry")
+	}
+
+	cmds := strings.Join(cs.AllowedCommands, ",")
+	fmt.Printf("Launching mcp-cli-adapter for %q with commands: %s\n", cs.Binary, cmds)
+	fmt.Println("Proxying stdio — type JSON-RPC requests or press Ctrl+C to stop")
+	fmt.Println()
+
+	return runSubprocess("mcp-cli-adapter",
+		"--binary="+cs.Binary,
+		"--commands="+cmds,
+	)
+}
+
+// runSubprocess executes a command, wiring its stdin/stdout/stderr to the
+// terminal, and waits for it to exit. Handles Ctrl+C gracefully.
+func runSubprocess(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	// Forward signals to the child process.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start %s: %w", name, err)
+	}
+
+	// Forward signals in background.
+	go func() {
+		for sig := range sigCh {
+			if cmd.Process != nil {
+				_ = cmd.Process.Signal(sig)
+			}
+		}
+	}()
+
+	err := cmd.Wait()
+	signal.Stop(sigCh)
+	close(sigCh)
+
+	if err != nil {
+		// Exit code 130 = killed by SIGINT (normal Ctrl+C).
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 130 {
+			return nil
+		}
+		return fmt.Errorf("%s exited with error: %w", name, err)
+	}
 	return nil
 }
 

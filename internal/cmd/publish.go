@@ -27,6 +27,26 @@ func runPublish(args []string) error {
 		readmeContent = string(data)
 	}
 
+	// Run security audit before publishing.
+	report := AuditSkill(spec)
+
+	// Print warnings.
+	for _, w := range report.Warnings {
+		fmt.Printf("  ⚠ %s\n", w)
+	}
+	// Print errors.
+	for _, e := range report.Errors {
+		fmt.Printf("  ✗ %s\n", e)
+	}
+
+	if report.HasErrors() {
+		return fmt.Errorf("security audit failed with %d error(s) — fix issues before publishing", len(report.Errors))
+	}
+
+	if len(report.Warnings) > 0 {
+		fmt.Printf("\n  %d warning(s) — proceeding with publish\n\n", len(report.Warnings))
+	}
+
 	fmt.Printf("Publishing %s@%s to %s...\n", spec.Name, spec.Version, registryURL())
 
 	if *dryRun {
